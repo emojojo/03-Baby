@@ -348,22 +348,35 @@ function generateDemoData() {
 // ============================================================================
 // 2. 数据加载、保存与本地 / GitHub 云端多端同步
 // ============================================================================
+// 检测是否运行在本地 server.py 环境（GitHub Pages 静态托管下跳过无效的 /api/data 请求）
+function isLocalServerEnv() {
+  if (typeof window === 'undefined' || !window.location) return false;
+  if (window.location.protocol === 'file:') return false;
+  const h = window.location.hostname || '';
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  if (/^192\.168\.\d+\.\d+$/.test(h) || /^10\.\d+\.\d+\.\d+$/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(h)) return true;
+  return false;
+}
+
 async function initApp() {
   // 0. 检查是否有家人一键配对链接参数 ?sync_key=...
   checkUrlSyncPairing();
 
-  // 1. 尝试从服务端加载（如果通过 server.py 启动）
+  // 1. 尝试从服务端加载（仅当通过本地 server.py 启动时）
   let loaded = null;
-  try {
-    const res = await fetch('/api/data', { cache: 'no-store' });
-    if (res.ok) {
-      const serverData = await res.json();
-      if (serverData && Array.isArray(serverData.records)) {
-        loaded = serverData;
+  if (isLocalServerEnv()) {
+    try {
+      const res = await fetchWithTimeout('/api/data', { cache: 'no-store' }, 5000);
+      if (res.ok) {
+        const serverData = await res.json();
+        if (serverData && Array.isArray(serverData.records)) {
+          loaded = serverData;
+        }
       }
+    } catch (e) {
+      // 本地服务暂不可用时继续尝试 localStorage
     }
-  } catch (e) {
-    // 静态打开或 GitHub Pages 模式，继续尝试本地缓存或直接读取仓库 data/baby_data.json
   }
 
   // 2. 尝试从 localStorage 加载
@@ -386,7 +399,7 @@ async function initApp() {
     appState = { deletedIds: [], updatedAt: Date.now(), ...loaded };
   } else {
     appState = generateDemoData();
-    await persistState(false);
+    saveStateLocal();
   }
 
   // 初始化日期选择器为今天
@@ -418,7 +431,7 @@ async function initApp() {
   });
 }
 
-async function persistState(pushToCloud = true) {
+function saveStateLocal() {
   appState.updatedAt = Date.now();
   if (!Array.isArray(appState.deletedIds)) appState.deletedIds = [];
   appState.records.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
@@ -429,21 +442,26 @@ async function persistState(pushToCloud = true) {
     console.warn('写入 localStorage 失败', e);
   }
 
-  // 同步到本地文件服务端 (server.py)
-  try {
-    await fetch('/api/data', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(appState)
-    });
-  } catch (e) {
-    // 纯静态环境忽略
+  // 同步到本地文件服务端 (仅 server.py 环境)
+  if (isLocalServerEnv()) {
+    try {
+      fetch('/api/data', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(appState)
+      }).catch(() => {});
+    } catch (e) {}
   }
+}
+
+async function persistState(pushToCloud = true) {
+  saveStateLocal();
 
   // 同步到 GitHub 家庭云端仓库
   if (pushToCloud && getCloudConfig()) {
-    await syncWithGitHubCloud(true);
+    return await syncWithGitHubCloud(true);
   }
+  return true;
 }
 
 async function loadDemoData(showAlert = false) {
@@ -584,8 +602,11 @@ function formatDurationSince(isoStr) {
 }
 
 function updateLiveHeaderPills() {
-  // 1. 距离上次喂奶
-  const lastFeed = appState.records.find(r => r.category === 'feed');
+  const nowPlusGrace = Date.now() + 5 * 60 * 1000;
+
+  // 1. 距离上次喂奶（优先取非未来时间记录，防止误录未来时间卡住状态）
+  const lastFeed = appState.records.find(r => r.category === 'feed' && new Date(r.timestamp).getTime() <= nowPlusGrace)
+    || appState.records.find(r => r.category === 'feed');
   const feedEl = document.getElementById('timeSinceFeed');
   const feedLabelEl = document.getElementById('nextFeedAlertLabel');
   if (lastFeed) {
@@ -606,7 +627,8 @@ function updateLiveHeaderPills() {
   }
 
   // 2. 距离上次换尿布
-  const lastDiaper = appState.records.find(r => r.category === 'diaper');
+  const lastDiaper = appState.records.find(r => r.category === 'diaper' && new Date(r.timestamp).getTime() <= nowPlusGrace)
+    || appState.records.find(r => r.category === 'diaper');
   document.getElementById('timeSinceDiaper').textContent = lastDiaper
     ? formatDurationSince(lastDiaper.timestamp)
     : '点击记录尿布';
@@ -794,10 +816,14 @@ async function toggleChecklistItem(itemId) {
     }
   }
 
-  await persistState();
+  saveStateLocal();
   renderAll();
   if (newState && item) {
     showToast(`✅ 已完成打卡：${item.label}`);
+  }
+  if (getCloudConfig()) {
+    updateCloudSyncHeaderUI('🔄 云端同步中...');
+    syncWithGitHubCloud(true, true);
   }
 }
 
@@ -1513,9 +1539,13 @@ async function deleteRecord(id) {
   if (!Array.isArray(appState.deletedIds)) appState.deletedIds = [];
   if (!appState.deletedIds.includes(id)) appState.deletedIds.push(id);
   appState.records = appState.records.filter(r => r.id !== id);
-  await persistState();
+  saveStateLocal();
   renderAll();
   showToast('🗑️ 已删除该条记录');
+  if (getCloudConfig()) {
+    updateCloudSyncHeaderUI('🔄 云端同步中...');
+    syncWithGitHubCloud(true, true);
+  }
 }
 
 // ============================================================================
@@ -1576,7 +1606,7 @@ function switchModalCategory(cat, prefill = {}) {
 
       <div class="form-group">
         <label>吃奶量 (ml) — 亲喂可填 0</label>
-        <input type="number" id="f_amountMl" class="form-input" value="${defaultMl}" min="0" max="350" step="5" />
+        <input type="number" id="f_amountMl" class="form-input" value="${defaultMl}" min="0" max="350" step="1" />
         <div class="preset-chips">
           ${[30, 45, 60, 75, 90, 105, 120, 150].map(v =>
             `<span class="preset-chip" onclick="document.getElementById('f_amountMl').value=${v}">${v}ml</span>`
@@ -1712,7 +1742,7 @@ function switchModalCategory(cat, prefill = {}) {
     box.innerHTML = `
       <div class="form-group">
         <label>本次睡眠时长 (分钟)</label>
-        <input type="number" id="s_durationMin" class="form-input" value="${defaultDur}" min="5" max="720" step="5" required />
+        <input type="number" id="s_durationMin" class="form-input" value="${defaultDur}" min="1" max="720" step="1" required />
         <div class="preset-chips">
           ${[30, 60, 90, 120, 150, 180, 240].map(m =>
             `<span class="preset-chip" onclick="document.getElementById('s_durationMin').value=${m}">${m/60}小时(${m}分)</span>`
@@ -1968,8 +1998,28 @@ function syncMgFromUmol() {
 
 async function submitRecordForm(e) {
   e.preventDefault();
-  const timestamp = document.getElementById('recordTimestamp').value || toDateTimeLocalStr(new Date());
+  let timestamp = document.getElementById('recordTimestamp').value || toDateTimeLocalStr(new Date());
   const note = document.getElementById('recordNote').value.trim();
+
+  // 防呆校验：防止跨午夜补录昨晚数据时忘了把日期改回昨天，导致未来时间一直置顶遮挡新记录
+  const nowDt = new Date();
+  const recDt = new Date(timestamp);
+  if (!Number.isNaN(recDt.getTime()) && recDt.getTime() > nowDt.getTime() + 10 * 60 * 1000) {
+    const nowHour = nowDt.getHours();
+    const selHour = recDt.getHours();
+    if (nowHour >= 0 && nowHour <= 5 && selHour >= 18 && selHour <= 23) {
+      const yesterdayTs = toDateTimeLocalStr(new Date(recDt.getTime() - 24 * 3600 * 1000));
+      if (confirm(`检测到当前是凌晨，你选的时间「${timestamp.replace('T', ' ')}」在未来。\n\n是否自动调整为昨天晚上「${yesterdayTs.replace('T', ' ')}」并保存？`)) {
+        timestamp = yesterdayTs;
+      } else {
+        return;
+      }
+    } else {
+      if (!confirm(`你选择的记录时间「${timestamp.replace('T', ' ')}」是未来的时间，可能会排在今日记录最前面。\n\n确定仍按这个时间保存吗？（点「取消」可返回修改时间）`)) {
+        return;
+      }
+    }
+  }
 
   const rec = {
     id: uid(),
@@ -2032,10 +2082,28 @@ async function submitRecordForm(e) {
   }
 
   appState.records.unshift(rec);
-  await persistState();
+  saveStateLocal();
+
+  // 确保新记录不会被当前日期/分类筛选条件隐藏
+  const filterDateEl = document.getElementById('filterDateInput');
+  if (filterDateEl && filterDateEl.value && !(rec.timestamp || '').startsWith(filterDateEl.value)) {
+    filterDateEl.value = '';
+  }
+  if (currentLogFilter !== 'all' && currentLogFilter !== rec.category) {
+    currentLogFilter = 'all';
+    document.querySelectorAll('#logFilterTabs .candy-tab').forEach((b, idx) => {
+      b.classList.toggle('active', idx === 0);
+    });
+  }
+
   closeRecordModal();
   renderAll();
   showToast(currentModalCategory === 'milestone' ? '🏆 已点亮宝宝人生大事记！' : '🍬 已成功保存宝宝记录！');
+
+  if (getCloudConfig()) {
+    updateCloudSyncHeaderUI('🔄 云端同步中...');
+    syncWithGitHubCloud(true, true);
+  }
 }
 
 // ============================================================================
@@ -2068,10 +2136,14 @@ async function saveProfileForm(e) {
     feedIntervalHours: Number(document.getElementById('profFeedInterval').value) || 3,
     milkFactor: Number(document.getElementById('profMilkFactor').value) || 150
   };
-  await persistState();
+  saveStateLocal();
   closeProfileModal();
   renderAll();
   showToast('💖 宝宝档案已更新！');
+  if (getCloudConfig()) {
+    updateCloudSyncHeaderUI('🔄 云端同步中...');
+    syncWithGitHubCloud(true, true);
+  }
 }
 
 // ============================================================================
@@ -2232,6 +2304,45 @@ function showToast(msg) {
 // 12. 家庭多端 GitHub 云端同步引擎（支持多部手机记录级无冲突自动合并）
 // ============================================================================
 let isCloudSyncing = false;
+let pendingCloudPush = false;
+
+function utf8ToBase64(str) {
+  if (typeof TextEncoder !== 'undefined') {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+  return btoa(unescape(encodeURIComponent(str)));
+}
+
+function base64ToUtf8(b64) {
+  const binary = atob(b64.replace(/\s/g, ''));
+  if (typeof TextDecoder !== 'undefined') {
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return decodeURIComponent(escape(binary));
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function getCloudConfig() {
   try {
@@ -2408,16 +2519,20 @@ function mergeBabyStates(local, remote) {
   return {
     isDemo: localNewer ? local.isDemo : remote.isDemo,
     updatedAt: Math.max(local.updatedAt || 0, remote.updatedAt || 0, Date.now()),
-    deletedIds: Array.from(deletedSet).slice(-500),
+    deletedIds: Array.from(deletedSet).slice(-2000),
     profile: localNewer ? local.profile : (remote.profile || local.profile),
     records: mergedRecords,
     dailyChecklist: mergedChecklist
   };
 }
 
-async function syncWithGitHubCloud(pushLocal = false, silent = false) {
+async function syncWithGitHubCloud(pushLocal = false, silent = false, retryCount = 0) {
   const cfg = getCloudConfig();
-  if (!cfg || isCloudSyncing) return false;
+  if (!cfg) return false;
+  if (isCloudSyncing) {
+    if (pushLocal) pendingCloudPush = true;
+    return false;
+  }
 
   isCloudSyncing = true;
   if (!silent) updateCloudSyncHeaderUI('🔄 云端同步中...');
@@ -2428,12 +2543,15 @@ async function syncWithGitHubCloud(pushLocal = false, silent = false) {
     'Accept': 'application/vnd.github+json'
   };
 
+  let needsRetry = false;
+  let success = false;
+
   try {
     // 1. 拉取云端最新的 data/baby_data.json 和它的 sha
-    const getRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}&_t=${Date.now()}`, {
+    const getRes = await fetchWithTimeout(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}&_t=${Date.now()}`, {
       headers,
       cache: 'no-store'
-    });
+    }, 15000);
 
     let remoteSha = null;
     let remoteState = null;
@@ -2441,11 +2559,24 @@ async function syncWithGitHubCloud(pushLocal = false, silent = false) {
     if (getRes.status === 200) {
       const fileInfo = await getRes.json();
       remoteSha = fileInfo.sha;
-      if (fileInfo.content) {
-        const cleanBase64 = fileInfo.content.replace(/\s/g, '');
-        const jsonStr = decodeURIComponent(escape(atob(cleanBase64)));
+      let encodedContent = fileInfo.content || '';
+      if (!encodedContent && fileInfo.sha) {
+        // 文件超过 1MB 时 GitHub Contents API 不内联 content，降级改走 Git Blob API
+        const blobUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/blobs/${fileInfo.sha}`;
+        const blobRes = await fetchWithTimeout(blobUrl, { headers, cache: 'no-store' }, 15000);
+        if (blobRes.ok) {
+          const blobInfo = await blobRes.json();
+          encodedContent = blobInfo.content || '';
+        }
+      }
+      if (encodedContent) {
+        const jsonStr = base64ToUtf8(encodedContent);
         remoteState = JSON.parse(jsonStr);
       }
+    } else if (getRes.status === 401 || getRes.status === 403) {
+      const authErr = new Error(`GitHub 同步令牌无效或权限不足 (${getRes.status})`);
+      authErr.isAuthError = true;
+      throw authErr;
     } else if (getRes.status !== 404) {
       throw new Error(`GitHub API 状态码 ${getRes.status}，请检查仓库名或 Token 权限`);
     }
@@ -2459,8 +2590,8 @@ async function syncWithGitHubCloud(pushLocal = false, silent = false) {
 
     // 3. 如果需要推送更新（或者云端还没有 data/baby_data.json 文件），写回 GitHub
     if (pushLocal || !remoteSha) {
-      const contentStr = JSON.stringify(appState, null, 2);
-      const base64Content = btoa(unescape(encodeURIComponent(contentStr)));
+      const contentStr = JSON.stringify(appState);
+      const base64Content = utf8ToBase64(contentStr);
       const body = {
         message: `🍼 更新宝宝成长记录 (${new Date().toLocaleString('zh-CN')})`,
         content: base64Content,
@@ -2468,30 +2599,47 @@ async function syncWithGitHubCloud(pushLocal = false, silent = false) {
       };
       if (remoteSha) body.sha = remoteSha;
 
-      const putRes = await fetch(apiUrl, {
+      const putRes = await fetchWithTimeout(apiUrl, {
         method: 'PUT',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
-      });
+      }, 15000);
 
-      if (!putRes.ok) {
+      if ((putRes.status === 409 || putRes.status === 422) && retryCount < 2) {
+        needsRetry = true;
+      } else if (putRes.status === 401 || putRes.status === 403) {
+        const authErr = new Error(`写入云端被拒绝 (${putRes.status})，请检查 Token 权限`);
+        authErr.isAuthError = true;
+        throw authErr;
+      } else if (!putRes.ok) {
         throw new Error(`写入云端失败 (${putRes.status})`);
       }
     }
 
-    const nowHM = formatTimeHM(new Date().toISOString());
-    updateCloudSyncHeaderUI(`🟢 云同步已连接 (${nowHM})`);
-    isCloudSyncing = false;
-    return true;
+    if (!needsRetry) {
+      const nowHM = formatTimeHM(new Date().toISOString());
+      updateCloudSyncHeaderUI(`🟢 云同步已连接 (${nowHM})`);
+      success = true;
+    }
   } catch (err) {
     console.warn('GitHub 云端同步异常:', err);
     updateCloudSyncHeaderUI('⚠️ 云同步失败 (点击检查)');
-    if (!silent) {
+    if (!silent || err.isAuthError) {
       alert('连接 GitHub 云端失败：' + err.message + '\n请确认：\n1. GitHub 上已创建该仓库\n2. Token 勾选了 repo (或 Contents Read & Write) 权限');
     }
+    success = false;
+  } finally {
     isCloudSyncing = false;
-    return false;
   }
+
+  if (needsRetry) {
+    return await syncWithGitHubCloud(true, silent, retryCount + 1);
+  }
+  if (pendingCloudPush) {
+    pendingCloudPush = false;
+    setTimeout(() => syncWithGitHubCloud(true, true), 150);
+  }
+  return success;
 }
 
 // 启动应用
